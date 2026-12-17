@@ -76,6 +76,7 @@ async function fetchDocument(url) {
   const res = await fetch(url, {
     redirect: 'follow',
     headers: { 'User-Agent': 'ExtractPDF/1.0' },
+    signal: AbortSignal.timeout(15000),
   });
   if (!res.ok && res.status !== 300) throw new Error(`Fetch failed: ${res.status}`);
   return { buf: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get('content-type') || '' };
