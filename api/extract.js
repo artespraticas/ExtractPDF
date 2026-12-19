@@ -86,10 +86,21 @@ function isPdf(url, ct)  { return ct.includes('pdf')  || url.toLowerCase().endsW
 function isDocx(url, ct) { return ct.includes('wordprocessingml') || ct.includes('msword') || url.toLowerCase().match(/\.docx?$/); }
 function stripHtml(html) { return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
 
+// pdf-parse bundles an old pdf.js whose first parse(s) in a fresh process can fail on some
+// valid PDFs ("Invalid number", "Illegal character", "bad XRef entry"). A retry on a fresh
+// copy of the bytes succeeds, so try up to 4 times before giving up.
+async function parsePdf(buf) {
+  let lastErr;
+  for (let i = 0; i < 4; i++) {
+    try { return await pdfParse(Buffer.from(buf)); } catch (err) { lastErr = err; }
+  }
+  throw lastErr;
+}
+
 async function extractDoc(url) {
   const { buf, contentType } = await fetchDocument(url);
   if (isPdf(url, contentType)) {
-    const data = await pdfParse(buf);
+    const data = await parsePdf(buf);
     return { url, format: 'pdf', text: data.text.slice(0, 50000), chars: data.text.length, pages: data.numpages, info: { title: data.info?.Title || null, author: data.info?.Author || null, subject: data.info?.Subject || null }, extracted_at: new Date().toISOString() };
   }
   if (isDocx(url, contentType)) {
