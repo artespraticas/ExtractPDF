@@ -190,7 +190,14 @@ const EXTRACT_ACCEPTS_PLAIN = [
 // Mirrors what gateway.require() advertises for these chains.
 const GATEWAY_WALLET = '0x77777777dcc4d5a8b6e418fd04d8997ef11000ee'; // arc-studio-allow-onchain-literal
 const GATEWAY_EXTRA = { name: 'GatewayWalletBatched', version: '1', verifyingContract: GATEWAY_WALLET };
-const EXTRACT_ACCEPTS_V2 = EXTRACT_ACCEPTS_PLAIN.map(a => ({ ...a, asset: a.asset.toLowerCase(), maxTimeoutSeconds: 604900, extra: GATEWAY_EXTRA }));
+const GATEWAY_ACCEPTS_V2 = EXTRACT_ACCEPTS_PLAIN.map(a => ({ ...a, asset: a.asset.toLowerCase(), maxTimeoutSeconds: 604900, extra: GATEWAY_EXTRA }));
+
+// Optional second rail: plain USDC (EIP-3009) on Base, verified and settled by the Coinbase facilitator.
+// OFF by default, so nothing changes until you set ENABLE_PLAIN_RAIL=true together with
+// CDP_API_KEY_ID and CDP_API_KEY_SECRET. The Circle Gateway options above are never touched.
+const PLAIN_RAIL = process.env.ENABLE_PLAIN_RAIL === 'true' && !!process.env.CDP_API_KEY_ID && !!process.env.CDP_API_KEY_SECRET;
+const PLAIN_ACCEPTS_V2 = PLAIN_RAIL ? [{ ...EXTRACT_ACCEPTS_PLAIN[0] }] : [];
+const EXTRACT_ACCEPTS_V2 = [...GATEWAY_ACCEPTS_V2, ...PLAIN_ACCEPTS_V2];
 
 function makePaymentRequiredHeader(resourceUrl = EXTRACT_RESOURCE.url) {
   const payload = {
@@ -271,6 +278,43 @@ const addMppHeader = (_req, res, next) => {
 // ---------------------------------------------------------------------------
 // When no payment header is present, return a rich 402 so validators can read schemas.
 // When payment header IS present, pass through Gateway middleware for verification.
+// ---- Plain USDC rail helpers (only used when PLAIN_RAIL is on) ----
+function decodePayment(req) {
+  const h = req.headers['payment-signature'] || req.headers['x-payment'];
+  try { return JSON.parse(Buffer.from(h, 'base64').toString('utf8')); } catch { return null; }
+}
+const isGatewayPayment = (p) => p?.accepted?.extra?.name === 'GatewayWalletBatched';
+
+async function facilitatorCall(path, authKey, body) {
+  const { facilitator } = await import('@coinbase/x402'); // loaded only when the plain rail is used
+  const auth = await facilitator.createAuthHeaders();
+  const r = await fetch(`${facilitator.url}/${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(auth?.[authKey] || {}) },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20000),
+  });
+  return r.json();
+}
+
+// Verify, then settle onchain. The document is only extracted after settlement succeeds.
+async function settlePlain(payment, res, next) {
+  const requirements = PLAIN_ACCEPTS_V2.find((a) => a.network === payment?.accepted?.network
+    && a.asset.toLowerCase() === String(payment?.accepted?.asset || '').toLowerCase());
+  if (!requirements) return res.status(402).json({ error: 'Unsupported payment option' });
+  const body = { x402Version: payment.x402Version ?? 2, paymentPayload: payment, paymentRequirements: requirements };
+  try {
+    const v = await facilitatorCall('verify', 'verify', body);
+    if (!v?.isValid) return res.status(402).json({ error: 'Payment verification failed', reason: v?.invalidReason || 'invalid' });
+    const st = await facilitatorCall('settle', 'settle', body);
+    if (!st?.success) return res.status(402).json({ error: 'Payment settlement failed', reason: st?.errorReason || 'settle_failed' });
+    res.setHeader('PAYMENT-RESPONSE', Buffer.from(JSON.stringify(st)).toString('base64'));
+    return next();
+  } catch (e) {
+    return res.status(502).json({ error: 'Payment processing error', message: e.message });
+  }
+}
+
 const gatewayMiddleware = gateway.require('$0.01');
 
 app.post('/api/extract', (req, res, next) => {
@@ -298,6 +342,10 @@ app.post('/api/extract', (req, res, next) => {
       });
   }
   // Has payment — run Gateway verification
+  if (PLAIN_RAIL) {
+    const payment = decodePayment(req);
+    if (payment && !isGatewayPayment(payment)) return settlePlain(payment, res, next);
+  }
   addMppHeader(req, res, () => gatewayMiddleware(req, res, next));
 }, async (req, res) => {
   const body = parseBody(req.body);
@@ -353,6 +401,10 @@ app.post('/api/extract/x402', (req, res, next) => {
         resource: { url: 'https://www.extractpdf.xyz/api/extract/x402', description: 'PDF and DOCX text extraction', mimeType: 'application/json' },
         extensions: { bazaar: BAZAAR_EXT },
       });
+  }
+  if (PLAIN_RAIL) {
+    const payment = decodePayment(req);
+    if (payment && !isGatewayPayment(payment)) return settlePlain(payment, res, next);
   }
   addMppHeader(req, res, () => gatewayMiddleware(req, res, next));
 }, async (req, res) => {
